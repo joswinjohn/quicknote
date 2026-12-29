@@ -41,3 +41,7 @@ ditto build/QuickNote.app /Applications/QuickNote.app
 ## Your notes
 
 Notes are plain Markdown files in `~/Library/Application Support/QuickNote/Notes`, with pasted images in `images` beside them. Equations are stored as `$LaTeX$`.
+
+## License
+
+[MIT](LICENSE)
