@@ -195,7 +195,10 @@ enum Markdown {
         for pattern in [heading, list] {
             result = pattern.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: result.utf16.count), withTemplate: "")
         }
-        for mark in ["**", "~~", "`"] { result = result.replacingOccurrences(of: mark, with: "") }
+        // The same patterns as the editor, so only marks that are hidden there are removed here.
+        for pattern in [code] + bold + [strike] + italic {
+            result = pattern.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: result.utf16.count), withTemplate: "$2")
+        }
         result = result.trimmingCharacters(in: .whitespaces)
         return result.isEmpty ? nil : result
     }
