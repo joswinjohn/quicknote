@@ -331,6 +331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         menu.addItem(.separator())
         add("Bulleted List", #selector(NoteTextView.markdownBullets), "8", [.command, .option], to: menu)
         add("Numbered List", #selector(NoteTextView.markdownNumbers), "7", [.command, .option], to: menu)
+        add("Checklist", #selector(NoteTextView.markdownChecklist), "9", [.command, .option], to: menu)
+        add("Check or Uncheck", #selector(NoteTextView.toggleChecked), "u", [.command, .shift], to: menu)
         add("Equation", #selector(NoteTextView.insertEquation), "e", [.command, .shift], to: menu)
         add("Horizontal Line", #selector(NoteTextView.markdownRule), to: menu)
     }

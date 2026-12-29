@@ -10,6 +10,7 @@ A small, fast notes app for macOS. It opens on a blank note, ready to type, with
 
 - **Fast and light:** native AppKit with no dependencies. Under 1 MB, and opens in about a quarter of a second.
 - **Live Markdown:** headings, bold, italic, strikethrough, code, lists and horizontal lines are styled as you type.
+- **Checklists:** type `- [ ] ` or press ⌥⌘9, then click a box to check it off.
 - **Equations:** type `1/2`, `x^2` or `sqrt` and edit the result in place, like MathQuill.
 - **Images:** paste them in; right-click to copy or download.
 - **Sidebar:** search and reopen earlier notes.
@@ -34,6 +35,7 @@ ditto build/QuickNote.app /Applications/QuickNote.app
 | Bold, italic, strikethrough | ⌘B, ⌘I, ⇧⌘X |
 | Headings, body text | ⌥⌘1–3, ⌥⌘0 |
 | Numbered, bulleted list | ⌥⌘7, ⌥⌘8 |
+| Checklist, check or uncheck | ⌥⌘9, ⇧⌘U |
 | Equation | ⇧⌘E |
 | Keep window on top | ⇧⌘T |
 | Move note to Trash | ⇧⌘⌫ |

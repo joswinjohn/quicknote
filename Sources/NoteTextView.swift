@@ -162,15 +162,22 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
                                       in: NSRange(location: 0, length: storage.length))
         return value == nil ? nil : range
     }
-    /// The image or equation that includes the character at `index`.
-    private func unitRange(at index: Int) -> NSRange? { imageRange(at: index) ?? equationRange(at: index) }
+    private func checkboxRange(at index: Int) -> NSRange? {
+        guard let storage = textStorage, index >= 0, index < storage.length else { return nil }
+        var range = NSRange()
+        let value = storage.attribute(.markdownCheckbox, at: index, longestEffectiveRange: &range,
+                                      in: NSRange(location: 0, length: storage.length))
+        return value == nil ? nil : range
+    }
+    /// The image, equation or checkbox that includes the character at `index`.
+    private func unitRange(at index: Int) -> NSRange? { imageRange(at: index) ?? equationRange(at: index) ?? checkboxRange(at: index) }
     private func image(startingAt index: Int) -> NSRange? { imageRange(at: index).flatMap { $0.location == index ? $0 : nil } }
     private func image(endingAt index: Int) -> NSRange? { imageRange(at: index - 1).flatMap { NSMaxRange($0) == index ? $0 : nil } }
     private func touchesImage(_ range: NSRange) -> Bool {
         image(startingAt: range.location) != nil || image(endingAt: NSMaxRange(range)) != nil
     }
 
-    /// Images and equations behave as one character: a selection can touch or cover one, but not end inside its source.
+    /// Images, equations and checkboxes behave as one character: a selection can touch or cover one, but not end inside its source.
     private func snapped(_ range: NSRange) -> NSRange {
         func inside(_ index: Int) -> NSRange? { unitRange(at: index).flatMap { $0.location < index ? $0 : nil } }
         if range.length == 0 {
@@ -223,7 +230,7 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
         if !deleteImage(selectedRange().location, moveTo: selectedRange().location + 1) { super.deleteWordForward(sender) }
     }
 
-    /// Deletes a whole image or equation, or steps over a character whose removal would break one. False if neither applies.
+    /// Deletes a whole image, equation or checkbox, or steps over a character whose removal would break one. False if neither applies.
     private func deleteImage(_ index: Int, moveTo target: Int) -> Bool {
         guard selectedRange().length == 0, !hasMarkedText() else { return false }
         if let unit = unitRange(at: index) {
@@ -332,7 +339,7 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
     private var isWritingEquation = false
     private static let formatActions: Set<Selector> = [
         #selector(markdownBold), #selector(markdownItalic), #selector(markdownStrikethrough), #selector(markdownHeading),
-        #selector(markdownBullets), #selector(markdownNumbers), #selector(markdownRule), #selector(insertEquation)]
+        #selector(markdownBullets), #selector(markdownNumbers), #selector(markdownChecklist), #selector(toggleChecked), #selector(markdownRule), #selector(insertEquation)]
 
     private func findMath(_ latex: String, _ location: Int, _ size: CGFloat) -> MathBox? {
         if let equationField, location == equationStart { return equationField.box }
@@ -485,6 +492,10 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
         if event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty, let location = equation(at: point) {
             return editEquation(at: location, point: point)
         }
+        if event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty, !hasMarkedText(),
+           let state = checkboxState(at: point) {
+            return toggleCheckbox(state)
+        }
         super.mouseDown(with: event)
     }
 
@@ -498,6 +509,45 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
             $0.box.frame.offsetBy(dx: origin.x + $0.baseline.x, dy: origin.y + $0.baseline.y).contains(location)
         }) else { return nil }
         return content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location) + hit.range.location
+    }
+
+    // MARK: Checklists
+
+    /// The location of the state character ("x" or a space) of the checkbox drawn at a point in this view.
+    private func checkboxState(at point: NSPoint) -> Int? {
+        let location = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        guard let manager = textLayoutManager, let content = manager.textContentManager,
+              let fragment = manager.textLayoutFragment(for: location) as? MarkdownFragment,
+              let checkbox = fragment.checkbox else { return nil }
+        let origin = fragment.layoutFragmentFrame.origin
+        guard checkbox.frame.insetBy(dx: -3, dy: -3).offsetBy(dx: origin.x, dy: origin.y).contains(location) else { return nil }
+        return content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location) + checkbox.state
+    }
+
+    /// Checks or unchecks one item without moving the cursor or scrolling to it.
+    private func toggleCheckbox(_ location: Int) {
+        let range = NSRange(location: location, length: 1)
+        let new = (string as NSString).substring(with: range) == " " ? "x" : " "
+        let selection = selectedRanges
+        breakUndoCoalescing()
+        guard shouldChangeText(in: range, replacementString: new) else { return }
+        textStorage?.replaceCharacters(in: range, with: new)
+        selectedRanges = selection
+        didChangeText()
+        breakUndoCoalescing()
+    }
+
+    /// Checks the selected items, or unchecks them if all are checked.
+    @objc func toggleChecked(_ sender: Any?) {
+        func state(_ line: String) -> NSRange? {
+            listMatch(in: line).map { $0.range(at: 4) }.flatMap { $0.location == NSNotFound ? nil : $0 }
+        }
+        let states = (string as NSString).substring(with: lineRange).components(separatedBy: "\n").compactMap { line in
+            state(line).map { (line as NSString).substring(with: $0) }
+        }
+        guard !states.isEmpty else { return NSSound.beep() }
+        let new = states.contains(" ") ? "x" : " "
+        editLines { line in state(line).map { (line as NSString).replacingCharacters(in: $0, with: new) } ?? line }
     }
 
     // MARK: Lists
@@ -523,6 +573,9 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
             return
         }
         var prefix = (line as NSString).substring(with: match.range)
+        if match.range(at: 4).location != NSNotFound {
+            prefix = (prefix as NSString).replacingCharacters(in: match.range(at: 4), with: " ") // new items start unchecked
+        }
         if match.range(at: 3).location != NSNotFound {
             let digits = match.range(at: 3)
             let number = Int((line as NSString).substring(with: digits)) ?? 0
@@ -646,15 +699,23 @@ final class NoteTextView: NSTextView, NSTextStorageDelegate, NSTextLayoutManager
     @objc func markdownBullets(_ sender: Any?) { toggleList { _ in "- " } }
     @objc func markdownNumbers(_ sender: Any?) { toggleList { "\($0). " } }
 
+    @objc func markdownChecklist(_ sender: Any?) { toggleList { _ in "- [ ] " } }
+
+    private enum ListKind { case bullets, numbers, checklist }
+    private func listKind(of line: String) -> ListKind? {
+        guard let match = listMatch(in: line) else { return nil }
+        if match.range(at: 4).location != NSNotFound { return .checklist }
+        return match.range(at: 3).location != NSNotFound ? .numbers : .bullets
+    }
+
     private func toggleList(_ marker: @escaping (Int) -> String) {
-        let numbered = marker(1) != marker(2)
+        let kind = listKind(of: marker(1))
         let lines = (string as NSString).substring(with: lineRange).components(separatedBy: "\n").filter { !$0.isEmpty }
-        let remove = !lines.isEmpty && lines.allSatisfy { line in
-            listMatch(in: line).map { ($0.range(at: 3).location != NSNotFound) == numbered } ?? false
-        }
+        let remove = !lines.isEmpty && lines.allSatisfy { listKind(of: $0) == kind }
         var index = 0
         editLines { line in
             if line.isEmpty && lines.count > 0 { return line }
+            if !remove, kind == .checklist, self.listKind(of: line) == kind { return line } // keeps checked items checked
             index += 1
             let indent = line.prefix { $0 == " " || $0 == "\t" }
             return indent + (remove ? "" : marker(index)) + Self.body(of: line).drop { $0 == " " || $0 == "\t" }

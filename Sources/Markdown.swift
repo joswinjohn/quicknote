@@ -5,6 +5,8 @@ extension NSAttributedString.Key {
     static let markdownRule = NSAttributedString.Key("quicknote.rule")
     /// Marks the "-", "*" or "+" that is drawn as a bullet.
     static let markdownBullet = NSAttributedString.Key("quicknote.bullet")
+    /// Whether a checklist item is checked, on the "- [ ] " that is drawn as a checkbox.
+    static let markdownCheckbox = NSAttributedString.Key("quicknote.checkbox")
     /// A `MarkdownImage`, on the reference it is drawn in place of.
     static let markdownImage = NSAttributedString.Key("quicknote.image")
     /// A `MathBox`, on the LaTeX it is drawn in place of.
@@ -17,8 +19,8 @@ private func regex(_ pattern: String) -> NSRegularExpression { try! NSRegularExp
 enum Markdown {
     static let rule = regex(#"^ {0,3}([-*_])([ \t]*\1){2,}[ \t]*$"#)
     static let heading = regex(#"^(#{1,6})[ \t]+"#)
-    /// Groups: indentation, marker, digits (numbered lists only).
-    static let list = regex(#"^([ \t]*)([-*+]|(\d{1,9})[.)])[ \t]+"#)
+    /// Groups: indentation, marker, digits (numbered lists only), state (checklists only; a space means unchecked).
+    static let list = regex(#"^([ \t]*)([-*+]|(\d{1,9})[.)])[ \t]+(?:\[([ xX])\][ \t]+)?"#)
 
     /// A stored image on a line of its own. Group: file name.
     static let image = regex(#"^!\[[^\]\n]*\]\(images/([A-Za-z0-9-]+\.[a-z]+)\)[ \t]*$"#)
@@ -118,12 +120,33 @@ enum Markdown {
             storage.addAttribute(.font, value: adding(.bold, to: base.withSize(size)), range: paragraph)
             if match.range.length < whole.length { mark(match.range) } else { dim(match.range) }
         } else if let match = list.firstMatch(in: line, range: whole) {
-            let marker = match.range(at: 2)
+            let marker = match.range(at: 2), state = match.range(at: 4)
+            let numbered = match.range(at: 3).location != NSNotFound, checklist = state.location != NSNotFound
+            if checklist {
+                let checked = text.substring(with: state) != " "
+                // The box takes the place of the bullet, but goes after a number.
+                let start = numbered ? state.location - 1 : marker.location
+                let bracket = NSRange(location: NSMaxRange(state), length: 1)
+                storage.addAttributes([.foregroundColor: NSColor.clear, .markdownCheckbox: checked],
+                                      range: absolute(NSRange(location: start, length: NSMaxRange(match.range) - start)))
+                storage.addAttribute(.font, value: NSFont.systemFont(ofSize: 0.01),
+                                     range: absolute(NSRange(location: start, length: bracket.location - start)))
+                // The closing bracket makes room for the box, so the width is the same in both states.
+                let advance = ("]" as NSString).size(withAttributes: [.font: base]).width
+                storage.addAttribute(.kern, value: base.pointSize * 1.2 - advance, range: absolute(bracket))
+                if checked {
+                    let content = NSRange(location: NSMaxRange(match.range), length: whole.length - NSMaxRange(match.range))
+                    storage.addAttributes([.foregroundColor: NSColor.tertiaryLabelColor,
+                                           .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: absolute(content))
+                }
+            }
             let paragraphStyle = NSMutableParagraphStyle()
-            let prefix = NSAttributedString(string: text.substring(with: match.range), attributes: [.font: base])
+            let prefix = storage.attributedSubstring(from: absolute(match.range))
             paragraphStyle.headIndent = prefix.size().width // wrapped lines align with the item's text
             storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: paragraph)
-            if match.range(at: 3).location == NSNotFound {
+            if checklist && !numbered {
+                text.replaceCharacters(in: marker, with: "-")
+            } else if !numbered {
                 storage.addAttributes([.foregroundColor: NSColor.clear, .markdownBullet: true], range: absolute(marker))
                 text.replaceCharacters(in: marker, with: "-") // so a "*" bullet can't pair up as italics
             } else {
@@ -204,7 +227,7 @@ enum Markdown {
     }
 }
 
-/// Draws bullets, horizontal lines and images over the (invisible) characters that stand for them.
+/// Draws bullets, checkboxes, horizontal lines and images over the (invisible) characters that stand for them.
 final class MarkdownFragment: NSTextLayoutFragment {
     private var attributed: NSAttributedString? { (textElement as? NSTextParagraph)?.attributedString }
     private var lineWidth: CGFloat {
@@ -220,6 +243,23 @@ final class MarkdownFragment: NSTextLayoutFragment {
               let image = attributed.attribute(.markdownImage, at: 0, effectiveRange: nil) as? MarkdownImage else { return nil }
         let origin = CGPoint(x: line.typographicBounds.minX, y: line.typographicBounds.minY + Self.imageMargin)
         return (image, CGRect(origin: origin, size: image.size))
+    }
+
+    /// The checkbox, the place of its state character in this paragraph, and its frame in this fragment's coordinates.
+    var checkbox: (checked: Bool, state: Int, frame: CGRect)? {
+        guard let attributed, let line = textLineFragments.first else { return nil }
+        var result: (Bool, Int, CGRect)?
+        attributed.enumerateAttribute(.markdownCheckbox, in: NSRange(location: 0, length: attributed.length)) { value, range, stop in
+            guard let checked = value as? Bool else { return }
+            stop.pointee = true
+            let bracket = (attributed.string as NSString).range(of: "]", range: range).location
+            guard bracket != NSNotFound, let font = attributed.attribute(.font, at: bracket, effectiveRange: nil) as? NSFont else { return }
+            let side = (font.pointSize * 0.95).rounded()
+            result = (checked, bracket - 1, CGRect(
+                x: line.typographicBounds.minX + line.locationForCharacter(at: bracket).x + 1,
+                y: line.typographicBounds.minY + line.glyphOrigin.y - (font.capHeight + side) / 2, width: side, height: side))
+        }
+        return result
     }
 
     /// Equations and the points where they start on the baseline, in this fragment's coordinates.
@@ -263,6 +303,7 @@ final class MarkdownFragment: NSTextLayoutFragment {
             let x = point.x + line.typographicBounds.minX
             context.fill(CGRect(x: x, y: point.y + line.typographicBounds.midY.rounded(), width: lineWidth, height: 1))
         }
+        if let (checked, _, frame) = checkbox { drawCheckbox(checked, in: frame.offsetBy(dx: point.x, dy: point.y), context) }
         attributed.enumerateAttribute(.markdownBullet, in: NSRange(location: 0, length: attributed.length)) { value, range, _ in
             guard value != nil, let font = attributed.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont else { return }
             let left = line.locationForCharacter(at: range.location).x
@@ -273,5 +314,26 @@ final class MarkdownFragment: NSTextLayoutFragment {
             context.setFillColor(NSColor.white.withAlphaComponent(0.7).cgColor)
             context.fillEllipse(in: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
         }
+    }
+
+    private func drawCheckbox(_ checked: Bool, in frame: CGRect, _ context: CGContext) {
+        let side = frame.width, radius = side * 0.25
+        guard checked else {
+            context.addPath(CGPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), cornerWidth: radius, cornerHeight: radius, transform: nil))
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.5).cgColor)
+            context.setLineWidth(1)
+            return context.strokePath()
+        }
+        context.addPath(CGPath(roundedRect: frame, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.setFillColor(NSColor.white.withAlphaComponent(0.55).cgColor)
+        context.fillPath()
+        context.addLines(between: [(0.25, 0.53), (0.43, 0.71), (0.76, 0.31)].map {
+            CGPoint(x: frame.minX + $0.0 * side, y: frame.minY + $0.1 * side)
+        })
+        context.setStrokeColor(NSColor(srgbRed: 0.075, green: 0.08, blue: 0.09, alpha: 1).cgColor)
+        context.setLineWidth(side * 0.13)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.strokePath()
     }
 }
