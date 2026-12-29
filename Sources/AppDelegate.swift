@@ -28,15 +28,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if CommandLine.arguments.contains("--launch-time") { reportLaunchTime() }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !window.isVisible && !window.isMiniaturized {
-            newNote(nil)
-            window.makeKeyAndOrderFront(nil)
-            return false
-        }
-        return true
-    }
-
     func applicationDidResignActive(_ notification: Notification) { save() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -109,15 +100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         defaults.set(NSStringFromRect(frame), forKey: "windowFrame")
     }
 
+    /// Closing the window quits. applicationShouldTerminate saves the note, or keeps the window open if it can't.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        root.textView.finishEquation()
-        return save()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        if root.sidebarOpen { setSidebar(open: false, animated: false) }
-        saveFrame()
-        newNote(nil)
+        NSApp.terminate(nil)
+        return false
     }
 
     @objc func toggleNotes(_ sender: Any?) { setSidebar(open: !root.sidebarOpen, animated: true) }
