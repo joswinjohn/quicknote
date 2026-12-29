@@ -1,17 +1,9 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate,
-                         NSToolbarDelegate, NSMenuItemValidation {
+/// The app as a whole: its windows, menu bar and the settings that all windows share.
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let store = NoteStore()
-    private let root = RootView()
-    private var window: NSWindow!
-    private var sidebar: SidebarView?
-
-    private var noteURL: URL?   // nil until a new note is first saved
-    private var dirty = false
-    private var saveTimer: Timer?
-
-    private var text: String { root.textView.string }
+    private var windows: [NoteWindow] = []
     private let defaults = UserDefaults.standard
 
     // MARK: Lifecycle
@@ -19,8 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.mainMenu = makeMainMenu()
-        makeWindow()
-        window.makeKeyAndOrderFront(nil)
+        newWindow(nil)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -28,236 +19,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if CommandLine.arguments.contains("--launch-time") { reportLaunchTime() }
     }
 
-    func applicationDidResignActive(_ notification: Notification) { save() }
+    /// `quicknote://new` opens a new note in a new window, for launchers such as Raycast.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.contains(where: { $0.scheme?.lowercased() == "quicknote" && $0.host()?.lowercased() == "new" }) else { return }
+        // An unused window is as good as a new one. When the URL launches the app, that is the window it opened with.
+        if let unused = windows.first(where: \.isUnused) { unused.bringForward() } else { newWindow(nil) }
+        NSApp.activate()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) { saveAll() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        saveFrame()
-        if leaveNote() {
-            store.trashUnusedImages()
-            return .terminateNow
+        if let frame = frontWindow?.editorFrame { defaults.set(NSStringFromRect(frame), forKey: "windowFrame") }
+        var saved = true
+        for window in windows where !window.leaveNote() {
+            guard window.confirmLosingChanges("Quit") else { return .terminateCancel }
+            saved = false
         }
-        let alert = NSAlert()
-        alert.messageText = "This note couldn’t be saved. Quit anyway?"
-        alert.informativeText = "Your latest changes will be lost."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        if saved { store.trashUnusedImages() }
+        return .terminateNow
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
-    // MARK: Window
+    // MARK: Windows
 
-    private func makeWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 396, height: 390),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                          backing: .buffered, defer: false)
-        window.title = "Untitled"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.isReleasedWhenClosed = false
-        window.isRestorable = false
-        window.tabbingMode = .disallowed
-        window.minSize = NSSize(width: 340, height: 240)
-        window.delegate = self
+    private var frontWindow: NoteWindow? {
+        NSApp.orderedWindows.lazy.compactMap { $0.delegate as? NoteWindow }.first ?? windows.last
+    }
 
-        let toolbar = NSToolbar(identifier: "main")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        window.toolbar = toolbar
-        window.toolbarStyle = .unified
+    @objc func newWindow(_ sender: Any?) { makeWindow().bringForward() }
 
-        window.contentView = root
-        root.textView.delegate = self
-        root.textView.images = store.images
-        root.formatButton.target = self
-        root.formatButton.action = #selector(showFormatMenu)
-        applyFont()
+    private func makeWindow() -> NoteWindow {
+        let new = NoteWindow(app: self, store: store)
+        new.setFont(font)
+        new.window.level = keepOnTop ? .floating : .normal
+        place(new.window)
+        windows.append(new)
+        return new
+    }
 
+    /// Below and to the right of the front window, or where the last window was when the app quit.
+    private func place(_ window: NSWindow) {
+        if let front = frontWindow, var frame = front.editorFrame, let screen = front.window.screen?.visibleFrame {
+            frame = frame.offsetBy(dx: 24, dy: -24)
+            // Starts again from the other side when there is no more room.
+            if frame.maxX > screen.maxX { frame.origin.x = screen.minX }
+            if frame.minY < screen.minY { frame.origin.y = screen.maxY - frame.height }
+            return window.setFrame(frame, display: false)
+        }
         let saved = NSRectFromString(defaults.string(forKey: "windowFrame") ?? "")
         if saved.width >= 340, NSScreen.screens.contains(where: { $0.visibleFrame.contains(saved) }) {
             window.setFrame(saved, display: false)
         } else {
             window.center()
         }
-        window.initialFirstResponder = root.textView
-        window.makeFirstResponder(root.textView)
-        window.level = defaults.bool(forKey: "keepOnTop") ? .floating : .normal
     }
 
-    /// Stores the frame as it is without the sidebar, because the app always opens with it closed.
-    private func saveFrame() {
-        guard !window.styleMask.contains(.fullScreen) else { return }
-        var frame = window.frame
-        if root.sidebarOpen, frame.width - RootView.sidebarWidth >= 340 {
-            frame.origin.x += RootView.sidebarWidth
-            frame.size.width -= RootView.sidebarWidth
-        }
-        defaults.set(NSStringFromRect(frame), forKey: "windowFrame")
+    func isOnlyWindow(_ window: NoteWindow) -> Bool { windows.allSatisfy { $0 === window } }
+
+    func windowClosed(_ window: NoteWindow) {
+        windows.removeAll { $0 === window }
+        // Keeps it alive until AppKit has finished closing it.
+        DispatchQueue.main.async { withExtendedLifetime(window) {} }
     }
-
-    /// Closing the window quits. applicationShouldTerminate saves the note, or keeps the window open if it can't.
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
-        return false
-    }
-
-    @objc func toggleNotes(_ sender: Any?) { setSidebar(open: !root.sidebarOpen, animated: true) }
-
-    private func setSidebar(open: Bool, animated: Bool) {
-        if sidebar == nil {
-            let view = SidebarView(store: store)
-            view.contentWidth = RootView.sidebarWidth - 8
-            view.onOpen = { [weak self] in self?.open($0) }
-            view.onDelete = { [weak self] in self?.delete($0) }
-            view.onFocusEditor = { [weak self] in self?.focusEditor() }
-            sidebar = view
-            root.sidebar = view
-        }
-        if open {
-            save()
-            sidebar?.reload(current: noteURL)
-        } else {
-            focusEditor()
-        }
-
-        window.minSize.width = open ? 340 + RootView.sidebarWidth : 340
-        if window.styleMask.contains(.fullScreen) {
-            root.sidebarOpen = open
-            return
-        }
-        // Grow to the left so the text stays where it is, unless there is no room on that side.
-        let editorWidth = root.bounds.width - (root.sidebarOpen ? RootView.sidebarWidth : 0)
-        var frame = window.frame
-        let right = frame.maxX
-        frame.size.width = editorWidth + (open ? RootView.sidebarWidth : 0)
-        frame.origin.x = right - frame.width
-        if open, let screen = window.screen?.visibleFrame { frame.origin.x = max(frame.origin.x, screen.minX) }
-
-        root.pinnedEditorWidth = editorWidth
-        let animate = animated && window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        window.setFrame(frame, display: true, animate: animate)
-        root.sidebarOpen = open
-        root.pinnedEditorWidth = nil
-    }
-
-    private func focusEditor() { window.makeFirstResponder(root.textView) }
 
     // MARK: Notes
 
-    @objc func newNote(_ sender: Any?) {
-        guard leaveNote() else { return }
-        show("", url: nil)
-        focusEditor()
-    }
+    func saveAll() { windows.forEach { $0.save() } }
 
-    private func open(_ url: URL) {
-        guard url.lastPathComponent != noteURL?.lastPathComponent, leaveNote() else { return }
-        do { show(try store.read(url), url: url) } catch { NSAlert(error: error).runModal() }
-    }
+    func refreshSidebars() { windows.forEach { $0.refreshSidebar() } }
 
-    private func show(_ string: String, url: URL?) {
-        noteURL = url
-        dirty = false
-        root.textView.string = string
-        root.textView.restyleAll()
-        root.textView.undoManager?.removeAllActions()
-        root.textView.setSelectedRange(NSRange(location: 0, length: 0))
-        root.textView.scrollToBeginningOfDocument(nil)
-        updateLabels()
-        refreshSidebar()
-    }
-
-    @objc func deleteNote(_ sender: Any?) {
-        // Saving first means the copy in the Trash has the latest text.
-        guard save() else { return }
-        if let noteURL { delete(noteURL) } else { show("", url: nil) }
-    }
-
-    private func delete(_ url: URL) {
-        let isCurrent = url.lastPathComponent == noteURL?.lastPathComponent
-        if isCurrent && !save() { return }
-        do { try store.trash(url) } catch {
-            NSAlert(error: error).runModal()
-            return
-        }
-        if isCurrent { show("", url: nil) } else { refreshSidebar() }
-    }
-
-    /// Writes pending changes. Returns false, leaving the note open and unsaved, if that fails.
-    @discardableResult
-    private func save() -> Bool {
-        saveTimer?.invalidate()
-        saveTimer = nil
-        guard dirty else { return true }
-        if noteURL == nil && isBlank { return true }
-        let url = noteURL ?? store.newURL()
-        do {
-            try store.write(text, to: url)
-        } catch {
-            root.count.stringValue = "Couldn’t save: \(error.localizedDescription)"
-            NSSound.beep()
-            return false
-        }
-        noteURL = url
-        dirty = false
-        refreshSidebar()
+    /// Returns false if no window shows the note.
+    func focusWindow(showing url: URL) -> Bool {
+        guard let window = windows.first(where: { $0.shows(url) }) else { return false }
+        window.bringForward()
         return true
     }
 
-    private var isBlank: Bool { text.allSatisfy(\.isWhitespace) }
-
-    /// Saves before another note replaces this one, and drops the file of a note that was emptied.
-    private func leaveNote() -> Bool {
-        root.textView.finishEquation()
-        guard save() else { return false }
-        if let noteURL, isBlank { try? store.trash(noteURL) }
-        return true
+    func openInNewWindow(_ url: URL) {
+        if focusWindow(showing: url) { return }
+        let new = makeWindow()
+        if new.open(url) { new.bringForward() } else { new.window.close() }
     }
 
-    private func refreshSidebar() {
-        guard root.sidebarOpen else { return }
-        // Deferred because this can run inside the table's own selection callback.
-        DispatchQueue.main.async { [self] in sidebar?.reload(current: noteURL) }
+    func delete(_ url: URL) {
+        if let window = windows.first(where: { $0.shows(url) }) { return window.deleteNote(nil) }
+        do { try store.trash(url) } catch { NSAlert(error: error).runModal() }
+        refreshSidebars()
     }
 
-    func textDidChange(_ notification: Notification) {
-        dirty = true
-        updateLabels()
-        if saveTimer == nil {
-            saveTimer = .scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in self?.save() }
-        }
-    }
+    // MARK: Settings
 
-    private func updateLabels() {
-        var string = text
-        string.makeContiguousUTF8()
-        root.textView.placeholder.isHidden = !string.isEmpty
-        let characters = Markdown.readable(string).count
-        root.count.stringValue = characters == 1 ? "1 character" : "\(characters.formatted()) characters"
-        let title = NoteStore.title(of: string)
-        root.title.stringValue = title
-        window.title = title
-    }
-
-    // MARK: Commands
-
-    @objc func copyNote(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
+    private var keepOnTop: Bool { defaults.bool(forKey: "keepOnTop") }
 
     @objc func toggleKeepOnTop(_ sender: Any?) {
-        let onTop = window.level != .floating
-        window.level = onTop ? .floating : .normal
-        defaults.set(onTop, forKey: "keepOnTop")
+        defaults.set(!keepOnTop, forKey: "keepOnTop")
+        windows.forEach { $0.window.level = keepOnTop ? .floating : .normal }
     }
 
-    private static let designs: [(name: String, design: NSFontDescriptor.SystemDesign)] = [
+    static let designs: [(name: String, design: NSFontDescriptor.SystemDesign)] = [
         ("System", .default), ("Serif", .serif), ("Rounded", .rounded), ("Monospaced", .monospaced),
     ]
     private var fontSize: CGFloat {
@@ -265,12 +126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return size == 0 ? 14 : size
     }
 
-    private func applyFont() {
+    private var font: NSFont {
         let base = NSFont.systemFont(ofSize: fontSize)
         let index = min(max(defaults.integer(forKey: "fontDesign"), 0), Self.designs.count - 1)
         let descriptor = base.fontDescriptor.withDesign(Self.designs[index].design)
-        root.setFont(descriptor.flatMap { NSFont(descriptor: $0, size: fontSize) } ?? base)
+        return descriptor.flatMap { NSFont(descriptor: $0, size: fontSize) } ?? base
     }
+    private func applyFont() { windows.forEach { $0.setFont(font) } }
 
     @objc func pickDesign(_ sender: NSMenuItem) {
         defaults.set(sender.tag, forKey: "fontDesign")
@@ -285,88 +147,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         applyFont()
     }
 
-    @objc private func showFormatMenu(_ sender: NSButton) {
-        let menu = NSMenu()
-        addMarkdownItems(to: menu)
-        menu.addItem(.separator())
-        addDesignItems(to: menu)
-        menu.addItem(.separator())
-        addSizeItems(to: menu)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -6), in: sender)
-    }
-
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(toggleNotes): item.title = root.sidebarOpen ? "Hide Notes" : "Show Notes"
-        case #selector(toggleKeepOnTop): item.state = window.level == .floating ? .on : .off
+        case #selector(toggleKeepOnTop): item.state = keepOnTop ? .on : .off
         case #selector(pickDesign): item.state = item.tag == defaults.integer(forKey: "fontDesign") ? .on : .off
-        case #selector(copyNote): return !text.isEmpty
-        case #selector(deleteNote): return noteURL != nil || !text.isEmpty
         default: break
         }
         return true
     }
 
-    // MARK: Menus
+    // MARK: Menu bar
 
-    @discardableResult
-    private func add(_ title: String, _ action: Selector, _ key: String = "",
-                     _ modifiers: NSEvent.ModifierFlags = .command, to menu: NSMenu, target: AnyObject? = nil) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = modifiers
-        item.target = target
-        menu.addItem(item)
-        return item
-    }
-
-    // No target: these go to the editor and are disabled while something else has focus.
-    private func addMarkdownItems(to menu: NSMenu) {
-        add("Bold", #selector(NoteTextView.markdownBold), "b", to: menu)
-        add("Italic", #selector(NoteTextView.markdownItalic), "i", to: menu)
-        add("Strikethrough", #selector(NoteTextView.markdownStrikethrough), "x", [.command, .shift], to: menu)
-        menu.addItem(.separator())
-        for (level, name) in ["Body", "Large Heading", "Medium Heading", "Small Heading"].enumerated() {
-            add(name, #selector(NoteTextView.markdownHeading), "\(level)", [.command, .option], to: menu).tag = level
-        }
-        menu.addItem(.separator())
-        add("Bulleted List", #selector(NoteTextView.markdownBullets), "8", [.command, .option], to: menu)
-        add("Numbered List", #selector(NoteTextView.markdownNumbers), "7", [.command, .option], to: menu)
-        add("Checklist", #selector(NoteTextView.markdownChecklist), "9", [.command, .option], to: menu)
-        add("Check or Uncheck", #selector(NoteTextView.toggleChecked), "u", [.command, .shift], to: menu)
-        add("Equation", #selector(NoteTextView.insertEquation), "e", [.command, .shift], to: menu)
-        add("Horizontal Line", #selector(NoteTextView.markdownRule), to: menu)
-    }
-
-    private func addDesignItems(to menu: NSMenu) {
-        for (index, entry) in Self.designs.enumerated() {
-            add(entry.name, #selector(pickDesign), to: menu, target: self).tag = index
-        }
-    }
-
-    private func addSizeItems(to menu: NSMenu) {
-        add("Bigger", #selector(biggerText), "+", to: menu, target: self)
-        add("Smaller", #selector(smallerText), "-", to: menu, target: self)
-        add("Actual Size", #selector(actualSize), "0", to: menu, target: self)
-    }
-
-    private func addFind(to menu: NSMenu) {
-        add("Find…", #selector(NSTextView.performFindPanelAction), "f", to: menu, target: root.textView).tag =
-            Int(NSFindPanelAction.showFindPanel.rawValue)
-    }
-
-    private func makeCommandMenu() -> NSMenu {
-        let menu = NSMenu()
-        add("New Note", #selector(newNote), "n", to: menu, target: self)
-        add("Show Notes", #selector(toggleNotes), "\\", to: menu, target: self)
-        addFind(to: menu)
-        add("Copy Note", #selector(copyNote), "c", [.command, .shift], to: menu, target: self)
-        menu.addItem(.separator())
-        add("Keep on Top", #selector(toggleKeepOnTop), "t", [.command, .shift], to: menu, target: self)
-        menu.addItem(.separator())
-        add("Move to Trash", #selector(deleteNote), "\u{8}", [.command, .shift], to: menu, target: self)
-        return menu
-    }
-
+    // No target: items for a note go to the front window, which passes them to its NoteWindow.
     private func makeMainMenu() -> NSMenu {
         let main = NSMenu()
         func submenu(_ title: String, _ build: (NSMenu) -> Void) {
@@ -375,79 +167,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
         }
         submenu("QuickNote") {
-            add("About QuickNote", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), to: $0)
+            $0.add("About QuickNote", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
             $0.addItem(.separator())
-            add("Hide QuickNote", #selector(NSApplication.hide), "h", to: $0)
-            add("Hide Others", #selector(NSApplication.hideOtherApplications), "h", [.command, .option], to: $0)
+            $0.add("Hide QuickNote", #selector(NSApplication.hide), "h")
+            $0.add("Hide Others", #selector(NSApplication.hideOtherApplications), "h", [.command, .option])
             $0.addItem(.separator())
-            add("Quit QuickNote", #selector(NSApplication.terminate), "q", to: $0)
+            $0.add("Quit QuickNote", #selector(NSApplication.terminate), "q")
         }
         submenu("File") {
-            add("New Note", #selector(newNote), "n", to: $0, target: self)
-            add("Copy Note", #selector(copyNote), "c", [.command, .shift], to: $0, target: self)
-            add("Close", #selector(NSWindow.performClose), "w", to: $0)
+            $0.add("New Window", #selector(newWindow), "n", target: self)
+            $0.add("New Note", #selector(NoteWindow.newNote), "t")
+            $0.add("Copy Note", #selector(NoteWindow.copyNote), "c", [.command, .shift])
+            $0.add("Close", #selector(NSWindow.performClose), "w")
             $0.addItem(.separator())
-            add("Move to Trash", #selector(deleteNote), "\u{8}", [.command, .shift], to: $0, target: self)
+            $0.add("Move to Trash", #selector(NoteWindow.deleteNote), "\u{8}", [.command, .shift])
         }
         submenu("Edit") {
-            add("Undo", Selector(("undo:")), "z", to: $0)
-            add("Redo", Selector(("redo:")), "z", [.command, .shift], to: $0)
+            $0.add("Undo", Selector(("undo:")), "z")
+            $0.add("Redo", Selector(("redo:")), "z", [.command, .shift])
             $0.addItem(.separator())
-            add("Cut", #selector(NSText.cut), "x", to: $0)
-            add("Copy", #selector(NSText.copy(_:)), "c", to: $0)
-            add("Paste", #selector(NSText.paste), "v", to: $0)
-            add("Select All", #selector(NSText.selectAll), "a", to: $0)
+            $0.add("Cut", #selector(NSText.cut), "x")
+            $0.add("Copy", #selector(NSText.copy(_:)), "c")
+            $0.add("Paste", #selector(NSText.paste), "v")
+            $0.add("Select All", #selector(NSText.selectAll), "a")
             $0.addItem(.separator())
-            addFind(to: $0)
+            $0.addFind()
         }
-        submenu("Format") { addMarkdownItems(to: $0) }
+        submenu("Format") { $0.addMarkdownItems() }
         submenu("View") {
-            add("Show Notes", #selector(toggleNotes), "\\", to: $0, target: self)
-            add("Keep on Top", #selector(toggleKeepOnTop), "t", [.command, .shift], to: $0, target: self)
+            $0.add("Show Notes", #selector(NoteWindow.toggleNotes), "\\")
+            $0.add("Keep on Top", #selector(toggleKeepOnTop), "t", [.command, .shift], target: self)
             $0.addItem(.separator())
-            addSizeItems(to: $0)
+            $0.addSizeItems(target: self)
         }
         submenu("Window") {
-            add("Minimize", #selector(NSWindow.performMiniaturize), "m", to: $0)
-            add("Zoom", #selector(NSWindow.performZoom), to: $0)
+            $0.add("Minimize", #selector(NSWindow.performMiniaturize), "m")
+            $0.add("Zoom", #selector(NSWindow.performZoom))
+            NSApp.windowsMenu = $0 // lists the open windows
         }
         return main
-    }
-
-    // MARK: Toolbar
-
-    private static let toolbarItems: [NSToolbarItem.Identifier] =
-        [.flexibleSpace, .init("commands"), .init("notes"), .init("new")]
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.toolbarItems }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.toolbarItems }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        func configure(_ item: NSToolbarItem, _ label: String, _ symbol: String, _ action: Selector?) -> NSToolbarItem {
-            item.label = label
-            item.toolTip = label
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-            item.isBordered = true
-            if let action {
-                item.target = self
-                item.action = action
-            }
-            return item
-        }
-        switch id.rawValue {
-        case "commands":
-            let item = NSMenuToolbarItem(itemIdentifier: id)
-            item.menu = makeCommandMenu()
-            item.showsIndicator = false
-            return configure(item, "Commands", "command", nil)
-        case "notes":
-            return configure(NSToolbarItem(itemIdentifier: id), "Notes",
-                             "rectangle.portrait.on.rectangle.portrait.angled", #selector(toggleNotes))
-        case "new":
-            return configure(NSToolbarItem(itemIdentifier: id), "New Note", "plus", #selector(newNote))
-        default:
-            return nil
-        }
     }
 
     // MARK: Diagnostics

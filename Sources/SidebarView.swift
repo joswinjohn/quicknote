@@ -3,6 +3,7 @@ import AppKit
 /// List of saved notes. Created the first time the sidebar is opened.
 final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     var onOpen: ((URL) -> Void)?
+    var onOpenInNewWindow: ((URL) -> Void)?
     var onDelete: ((URL) -> Void)?
     var onFocusEditor: (() -> Void)?
 
@@ -43,6 +44,7 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         table.target = self
         table.action = #selector(clicked)
         let menu = NSMenu()
+        menu.addItem(withTitle: "Open in New Window", action: #selector(openClickedInNewWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Move to Trash", action: #selector(deleteClicked), keyEquivalent: "").target = self
         table.menu = menu
 
@@ -88,6 +90,10 @@ final class SidebarView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     @objc private func clicked() {
         if table.clickedRow >= 0 { onFocusEditor?() }
+    }
+
+    @objc private func openClickedInNewWindow() {
+        if notes.indices.contains(table.clickedRow) { onOpenInNewWindow?(notes[table.clickedRow].url) }
     }
 
     @objc private func deleteClicked() {

@@ -14,6 +14,7 @@ A small, fast notes app for macOS. It opens on a blank note, ready to type, with
 - **Equations:** type `1/2`, `x^2` or `sqrt` and edit the result in place, like MathQuill.
 - **Images:** paste them in; right-click to copy or download.
 - **Sidebar:** search and reopen earlier notes.
+- **Multiple windows:** press ⌘N, or right-click a note in the sidebar and choose Open in New Window.
 - **Automatic saving:** there is no save button.
 
 ## Install
@@ -29,7 +30,8 @@ ditto build/QuickNote.app /Applications/QuickNote.app
 
 | Action | Keys |
 |---|---|
-| New note | ⌘N |
+| New note in a new window | ⌘N |
+| New note in this window | ⌘T |
 | Show or hide notes | ⌘\ |
 | Find | ⌘F |
 | Bold, italic, strikethrough | ⌘B, ⌘I, ⇧⌘X |
@@ -39,6 +41,10 @@ ditto build/QuickNote.app /Applications/QuickNote.app
 | Equation | ⇧⌘E |
 | Keep window on top | ⇧⌘T |
 | Move note to Trash | ⇧⌘⌫ |
+
+## Open from Raycast
+
+Opening `quicknote://new` starts a new note in a new window, launching the app if needed. In Raycast, run **Create Quicklink**, enter `quicknote://new` as the link, then give the quicklink a hotkey in Raycast's settings. In a terminal, use `open quicknote://new`.
 
 ## Your notes
 
